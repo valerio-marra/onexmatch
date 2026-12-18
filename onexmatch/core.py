@@ -2,6 +2,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from astropy.coordinates import SkyCoord
+from astropy.stats import circmean
 from astropy import units as u
 import os
 import cartopy.crs as ccrs
@@ -11,6 +12,34 @@ import matplotlib.gridspec as gridspec
 from scipy.stats import multivariate_normal
 from scipy.stats import gaussian_kde
 from matplotlib.colors import LogNorm
+
+
+def _sky_axes(fig, position, lon, dec, max_sep_arcsec):
+    """Frame the matches in projected coordinates, including fields crossing RA zero."""
+    sky = ccrs.PlateCarree()
+    projection = ccrs.Gnomonic(
+        central_longitude=np.rad2deg(circmean(np.deg2rad(lon))),
+        central_latitude=np.median(dec),
+    )
+    x, y, _ = projection.transform_points(sky, lon, dec).T
+
+    # A gnomonic map has a finite circular boundary and cannot show the far hemisphere.
+    radius = np.hypot(x, y).max()
+    if not np.isfinite(radius) or 1.1 * radius > projection.x_limits[1]:
+        ax = fig.add_subplot(position, projection=sky)
+        ax.set_global()
+        return ax
+
+    # Leave at least one matching radius around even a single catalog position.
+    span = max(np.ptp(x), np.ptp(y))
+    match_radius = projection.globe.semimajor_axis * np.deg2rad(max_sep_arcsec / 3600)
+    half_width = span / 2 + max(0.05 * span, match_radius)
+    xc, yc = (x.max() + x.min()) / 2, (y.max() + y.min()) / 2
+    ax = fig.add_subplot(position, projection=projection)
+    ax.set_xlim(xc - half_width, xc + half_width)
+    ax.set_ylim(yc - half_width, yc + half_width)
+    return ax
+
 
 def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, verbose=True, make_plot=True, show_duplicates=True, draw_lines=False):
     """
@@ -282,10 +311,10 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
             # use positional indices
             unmatched_your = your_df.drop(index=df_unique[f'{your_label}_idx'].values)
 
-        # Compute the average Dec in radians for tangent-plane projections (gnomonic projection)
         dec_rad = np.deg2rad(final_df[my_dec])
-        # Correct ΔRA for declination
-        delta_ra = (final_df[f'RA_{your_label}'] - final_df[my_ra]) * np.cos(dec_rad) * 3600  # arcsec
+        # Use the short angular difference for pairs straddling RA zero.
+        delta_ra = final_df[f'RA_{your_label}'].astype(float) - final_df[my_ra]
+        delta_ra = ((delta_ra + 180) % 360 - 180) * np.cos(dec_rad) * 3600  # arcsec
         delta_dec = (final_df[f'DEC_{your_label}'] - final_df[my_dec]) * 3600  # arcsec
         # Compute statistics
         if len(final_df) > 1:
@@ -299,8 +328,12 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
         else:
             sigma_ra = sigma_dec = corr = 0.0
 
-        # Skip KDE / KL if too many points
-        enable_kde = len(final_df) <= 20000
+        # A 2D KDE needs at least three non-collinear offsets and a nonzero grid.
+        enable_kde = (
+            3 <= len(final_df) <= 20000
+            and percentile_95 > 0
+            and np.linalg.matrix_rank(cov) == 2
+        )
         if enable_kde:
             # Stack the data
             samples = np.vstack([delta_ra, delta_dec])
@@ -321,7 +354,6 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
             kl_divergence = np.sum(p[mask] * np.log(p[mask] / q[mask])) * ((xmax - xmin) * (ymax - ymin)) / len(p)
         else:
             kl_divergence = np.nan
-            xmin = xmax = ymin = ymax = percentile_95  # placeholders
 
 
         # print(
@@ -342,21 +374,30 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
         axes[0] = fig.add_subplot(gs[0])
         axes[0].set_title(f"Median: {median_xm:.2g}\"  -  95th perc: {percentile_95:.2g}\"", fontsize=12)
         filtered_plot = d2d[d2d < max_sep * 3].arcsec
-        bins = np.logspace(np.log10(filtered_plot.min()), np.log10(filtered_plot.max()), 100)
+        # Include exact matches in a linear first bin without taking log(0).
+        lower = min(2e-3, max_sep_arcsec / 100)
+        bins = np.geomspace(lower, max_sep_arcsec * 3, 100)
+        if filtered_plot.min() < lower:
+            bins = np.r_[0, bins]
+            axes[0].set_xscale('symlog', linthresh=lower, linscale=0.6)
+        else:
+            axes[0].set_xscale('log')
         axes[0].hist(filtered_plot, bins=bins, log=True, color='red', alpha=0.5, label=f"Plotted: {len(filtered_plot)}")
         axes[0].hist(final_df['separation_arcsec'].values, bins=bins, log=True, label=f"Matches: {len(final_df)}")
         axes[0].set_ylabel('Counts', labelpad=-2, fontsize=12)
         axes[0].set_xlabel('Distance (arcsec)', fontsize=12)
         axes[0].axvline(max_sep.value, color='red', linestyle='dashed', label=f'Max sep: {max_sep.value:.2g}"')
+        if bins[0] == 0:
+            # Leave room for the legend above a potentially tall zero bin.
+            axes[0].margins(y=0.3)
+            axes[0].set_ylim(bottom=0.5)
         axes[0].legend(fontsize=10)
-        axes[0].set_xscale('log')
-        axes[0].set_xlim(2*1e-3, max_sep_arcsec * 2.5)
-        # axes[0].set_ylim(1, 500)
+        axes[0].set_xlim(bins[0], max_sep_arcsec * 2.5)
         axes[0].tick_params(labelsize=10)
         axes[0].set_aspect(1.0 / axes[0].get_data_ratio(), adjustable='box')
 
         axes[1] = fig.add_subplot(gs[1])
-        axes[1].hist2d(delta_ra, delta_dec, bins=60, cmap='viridis', norm=LogNorm())
+        axes[1].hist2d(delta_ra, delta_dec, bins=60, cmin=1, cmap='viridis', norm=LogNorm())
         axes[1].set_xlabel(r'$\Delta$RA (arcsec)',fontsize=12)
         axes[1].set_ylabel(r'$\Delta$Dec (arcsec)', labelpad=-2, fontsize=12)
         axes[1].set_aspect('equal', adjustable='box')
@@ -392,47 +433,15 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
         # --- Coordinate conversion functions ---
         def convert_ra_to_long(ravals):
             """Convert RA [0, 360] to longitude [-180, 180], with flipped sign"""
-            longvals = np.atleast_1d(ravals).copy()
-            longvals[longvals > 180] -= 360
-            return -longvals
+            return (180 - np.asarray(ravals, dtype=float)) % 360 - 180
 
-        def convert_long_to_ra(longvals):
-            """Convert longitude [-180, 180] to RA [0, 360], with flipped sign"""
-            ravals = np.atleast_1d(-longvals).copy()
-            ravals[ravals < 0] += 360
-            return ravals
-
-        central_ra = np.median(final_df[my_ra].values)
-        central_dec = np.median(final_df[my_dec].values)
-        ra_min, ra_max = final_df[my_ra].values.min(), final_df[my_ra].values.max()
-        dec_min, dec_max = final_df[my_dec].values.min(), final_df[my_dec].values.max()
-        ra_span_raw = ra_max - ra_min
-        dec_span_raw = dec_max - dec_min
-        ra_min -= 0.05 * ra_span_raw * np.cos(np.deg2rad(central_dec))
-        ra_max += 0.05 * ra_span_raw * np.cos(np.deg2rad(central_dec))
-        dec_min -= 0.05 * dec_span_raw
-        dec_max += 0.05 * dec_span_raw
-
-        # Compute angular spans (RA already corrected by cos(Dec))
-        ra_span_proj = (ra_max - ra_min) * np.cos(np.deg2rad(central_dec))
-        dec_span = dec_max - dec_min
-
-        # Enforce aspect ratio = 1 by adjusting the smaller span
-        if ra_span_proj > dec_span:
-            delta = (ra_span_proj - dec_span) / 2
-            dec_min -= delta
-            dec_max += delta
-        else:
-            delta = (dec_span - ra_span_proj) / (2 * np.cos(np.deg2rad(central_dec)))
-            ra_min -= delta
-            ra_max += delta
-
-        axes[2] = fig.add_subplot(gs[2], projection=ccrs.Gnomonic(central_longitude=convert_ra_to_long(central_ra)[0], central_latitude=central_dec))
-        axes[2].set_extent([convert_ra_to_long(ra_min), convert_ra_to_long(ra_max), dec_min, dec_max],crs=ccrs.PlateCarree())
+        matched_lon = convert_ra_to_long(final_df[my_ra])
+        axes[2] = _sky_axes(fig, gs[2], matched_lon, final_df[my_dec].values, max_sep_arcsec)
         gl = axes[2].gridlines(
             draw_labels=True,
-            xformatter=ticker.FuncFormatter(lambda x, pos: f"{convert_long_to_ra(x)[0]:.1f}"),
-            yformatter=ticker.StrMethodFormatter("{x:.1f}"),
+            xlocs=ticker.MaxNLocator(nbins=5),
+            xformatter=ticker.FuncFormatter(lambda x, pos: f"{-x % 360:.8g}"),
+            yformatter=ticker.StrMethodFormatter("{x:.8g}"),
             x_inline=False,
             y_inline=False
         )
@@ -444,7 +453,7 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
         gl.ylabel_style = {'rotation': 0, 'ha': 'right', 'fontsize': 10}
 
         # --- Plotting ---
-        axes[2].scatter(convert_ra_to_long(final_df[my_ra]), final_df[my_dec],
+        axes[2].scatter(matched_lon, final_df[my_dec],
                         transform=ccrs.PlateCarree(), zorder=4,
                         s=3, alpha=1, facecolors='blue', edgecolors='red', linewidths=0, marker='o') # label=f'{my_label} (matched)',
 
@@ -489,8 +498,12 @@ def onexmatch(my_labels, your_labels, max_sep_arcsec=1, ambiguity_arcsec=None, v
         axes[2].text(-0.11, 0.45, "DEC [deg]", transform=axes[2].transAxes,
                     ha='right', va='center', rotation='vertical',
                     fontsize=12)
-        axes[2].text(0.99, 0.99, "Gnomonic projection", transform=axes[2].transAxes,
-             ha='right', va='top', fontsize=9, color='black', bbox=dict(boxstyle='round,pad=0.1', facecolor='white', alpha=0.8, edgecolor='none'))
+        projection_name = "Gnomonic" if isinstance(axes[2].projection, ccrs.Gnomonic) else "Plate Carrée"
+        axes[2].text(
+            0.99, 0.99, f"{projection_name} projection", transform=axes[2].transAxes,
+            ha='right', va='top', fontsize=9, color='black', zorder=7,
+            bbox=dict(boxstyle='round,pad=0.1', facecolor='white', alpha=0.9, edgecolor='none')
+        )
 
         # plt.tight_layout() # not supported by cartopy
         fig.subplots_adjust(left=0, right=1, top=1, bottom=0)

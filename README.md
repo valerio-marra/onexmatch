@@ -14,6 +14,8 @@ The histogram below shows the distribution of separations, including the applied
 
 <img src="example/output2.png" width="450"/>
 
+Exact matches are included in a linear bin at zero separation. The sky map uses a gnomonic projection for local fields, including those crossing RA 0°, and switches to a full-sky Plate Carrée map for wider fields that do not fit. If there are too few independent offsets to estimate a 2D density, the plot reports the KL divergence as unavailable.
+
 ---
 
 ## Features
